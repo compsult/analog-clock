@@ -1,0 +1,7 @@
+# Daily timer productivity state
+.clock_timer_counts.json
+.clock_timer_counts.json.tmp
+
+# Python bytecode
+__pycache__/
+*.py[cod]

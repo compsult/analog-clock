@@ -175,6 +175,12 @@ def get_today_key(current_time=None):
     return time.strftime("%Y-%m-%d", current_time or time.localtime())
 
 
+def format_window_title(current_time=None):
+    """Format the window title bar with the day of week and date."""
+    t = current_time or time.localtime()
+    return f"{time.strftime('%A, %b', t)} {t.tm_mday}, {t.tm_year}"
+
+
 def load_timer_counts(stats_path=None):
     """Load daily completed 30-minute timer counts from disk."""
     path = stats_path or TIMER_STATS_FILE
@@ -795,6 +801,7 @@ class AnalogClockApp:
         self.timer_end_time = None
         self.timer_counts = load_timer_counts(self.stats_path)
         self.timer_count_date = get_today_key(self.localtime_fn(self.wall_clock()))
+        self._title_date = None
         self.active_alerts = []
         self._alert_meta = {}
         self.alert_banner_visible = False
@@ -806,7 +813,7 @@ class AnalogClockApp:
             self.update_clock()
 
     def _build_ui(self):
-        self.root.title("Analog Clock with Alarm & Timer")
+        self.update_window_title()
         self.root.configure(bg=BG_WINDOW)
         self.root.resizable(False, False)
         self.root.attributes("-topmost", True)
@@ -1303,6 +1310,7 @@ class AnalogClockApp:
         now_epoch = self.wall_clock()
         current_time = self.localtime_fn(now_epoch)
         today_key = get_today_key(current_time)
+        self.update_window_title(current_time)
         if today_key != self.timer_count_date:
             self.timer_count_date = today_key
             self.timer_counts.clear()
@@ -1453,6 +1461,14 @@ class AnalogClockApp:
                 flash_bg=DIAL_TIMER_FLASH_BG,
                 flash_rim=DIAL_TIMER_FLASH_RIM,
             )
+
+    def update_window_title(self, current_time=None):
+        """Update the window title bar when the calendar date changes."""
+        t = current_time or self.localtime_fn(self.wall_clock())
+        date_key = get_today_key(t)
+        if date_key != self._title_date:
+            self._title_date = date_key
+            self.root.title(format_window_title(t))
 
     def update_clock(self):
         """Scheduled 200ms loop that survives transient errors and never stalls."""

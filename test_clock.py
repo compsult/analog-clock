@@ -332,6 +332,13 @@ class TestTimeAndAlarmHelpers(unittest.TestCase):
         self.assertEqual(clock.format_timer_remaining(0), "00:00")
         self.assertEqual(clock.format_timer_remaining(-5), "00:00")
 
+    def test_format_window_title(self):
+        dt = time.localtime(datetime.datetime(2026, 12, 31, 11, 8, 0).timestamp())
+        self.assertEqual(clock.format_window_title(dt), "Thursday, Dec 31, 2026")
+
+        single_digit_day = time.localtime(datetime.datetime(2026, 1, 5, 9, 0, 0).timestamp())
+        self.assertEqual(clock.format_window_title(single_digit_day), "Monday, Jan 5, 2026")
+
 
 class TestAlertSoundPlayer(unittest.TestCase):
     def test_generate_chime_wav_is_valid_audible_pcm(self):
@@ -946,6 +953,15 @@ class TestTimerAndAlarmTriggers(HeadlessClockTestCase):
         self.app.on_entry_focus_in(None)
         self.assertEqual(self.app.alarm_time.get(), clock.PLACEHOLDER)
         self.assertEqual(self.app.alarm_entry["fg"], clock.ENTRY_PLACEHOLDER_FG)
+
+    def test_window_title_shows_day_of_week_and_date_and_updates_at_midnight(self):
+        # Initial time in setUp is Tuesday, Dec 15, 2026
+        self.assertEqual(self.root["title"], "Tuesday, Dec 15, 2026")
+
+        # Advance past midnight to Wednesday, Dec 16, 2026
+        self.now_epoch = datetime.datetime(2026, 12, 16, 0, 0, 1).timestamp()
+        self.app.tick()
+        self.assertEqual(self.root["title"], "Wednesday, Dec 16, 2026")
 
 
 class TestRealTkModalIntegration(unittest.TestCase):

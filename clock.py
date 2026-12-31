@@ -80,6 +80,7 @@ ALERT_TITLE_TIMER_FG = "#2dd4bf"
 PLACEHOLDER = "HH:MM AM/PM"
 TIMER_DURATION_SECONDS = 30 * 60
 SNOOZE_DURATION_MINUTES = 5
+MAX_ALARMS = 5
 TIMER_STATS_FILE = os.path.join(
     os.path.dirname(os.path.realpath(__file__)),
     ".clock_timer_counts.json",
@@ -264,7 +265,7 @@ def generate_chime_wav(wav_path=FALLBACK_WAV_PATH, sample_rate=44100):
 
     tmp_path = f"{wav_path}.{os.getpid()}.tmp"
     try:
-        with wave.open(tmp_path, "wb") as wf:
+        with open(tmp_path, "wb") as raw_f, wave.open(raw_f, "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
             wf.setframerate(sample_rate)
@@ -764,8 +765,98 @@ def on_btn_leave(event):
         btn.config(bg=btn._normal_bg)
 
 
+class AlarmSlot:
+    """State and widgets for a single alarm row."""
+
+    def __init__(self, slot_id, root, parent, removable=False, on_toggle=None, on_confirm=None, on_remove=None, on_focus_in=None, on_focus_out=None, on_key_release=None):
+        self.slot_id = slot_id
+        self.removable = removable
+        self.alarm_time = tk.StringVar(master=root, value=PLACEHOLDER)
+        self.alarm_active = tk.BooleanVar(master=root, value=False)
+        self.confirmed_alarm_time = tk.StringVar(master=root, value="")
+        self.confirmed_alarm_24 = tk.StringVar(master=root, value="")
+        self.alarm_target_time = None
+        self.alarm_snoozed = False
+
+        self.row_frame = tk.Frame(parent, bg=BG_PANEL)
+
+        self.entry = tk.Entry(
+            self.row_frame,
+            textvariable=self.alarm_time,
+            width=11 if removable else 13,
+            justify="center",
+            font=("Helvetica", 11),
+            bg=ENTRY_BG,
+            fg=ENTRY_PLACEHOLDER_FG,
+            insertbackground=ENTRY_FG,
+            disabledbackground=ENTRY_DISABLED_BG,
+            disabledforeground=BTN_DISABLED_FG,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER_PANEL,
+            highlightcolor=BTN_PRIMARY_HOVER,
+            state="disabled",
+        )
+        if on_focus_in is not None:
+            self.entry.bind("<FocusIn>", lambda e: on_focus_in(self, e))
+        if on_focus_out is not None:
+            self.entry.bind("<FocusOut>", lambda e: on_focus_out(self, e))
+        if on_key_release is not None:
+            self.entry.bind("<KeyRelease>", lambda e: on_key_release(self, e))
+        if on_confirm is not None:
+            self.entry.bind("<Return>", lambda e: on_confirm(self, e))
+        self.entry.pack(side=tk.LEFT, ipady=4, padx=(0, 8), fill=tk.X, expand=True)
+
+        self.toggle_button = tk.Button(
+            self.row_frame,
+            text="Set Alarm",
+            command=(lambda: on_toggle(self)) if on_toggle is not None else None,
+            font=("Helvetica", 10, "bold"),
+            relief="flat",
+            bd=0,
+            padx=10 if removable else 12,
+            pady=5,
+        )
+        self.toggle_button.bind("<Enter>", on_btn_enter)
+        self.toggle_button.bind("<Leave>", on_btn_leave)
+        set_button_style(self.toggle_button, BTN_PRIMARY_BG, BTN_PRIMARY_HOVER, enabled=True)
+        self.toggle_button.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.confirm_button = tk.Button(
+            self.row_frame,
+            text="Confirm",
+            command=(lambda: on_confirm(self)) if on_confirm is not None else None,
+            font=("Helvetica", 10, "bold"),
+            relief="flat",
+            bd=0,
+            padx=10 if removable else 12,
+            pady=5,
+        )
+        self.confirm_button.bind("<Enter>", on_btn_enter)
+        self.confirm_button.bind("<Leave>", on_btn_leave)
+        set_button_style(self.confirm_button, BTN_CONFIRM_BG, BTN_CONFIRM_HOVER, enabled=False)
+        self.confirm_button.pack(side=tk.LEFT)
+
+        self.remove_button = None
+        if removable:
+            self.remove_button = tk.Button(
+                self.row_frame,
+                text="×",
+                command=(lambda: on_remove(self)) if on_remove is not None else None,
+                font=("Helvetica", 10, "bold"),
+                relief="flat",
+                bd=0,
+                padx=7,
+                pady=5,
+            )
+            self.remove_button.bind("<Enter>", on_btn_enter)
+            self.remove_button.bind("<Leave>", on_btn_leave)
+            set_button_style(self.remove_button, BTN_SECONDARY_BG, BTN_DANGER_BG, fg=ENTRY_FG, enabled=True)
+            self.remove_button.pack(side=tk.LEFT, padx=(6, 0))
+
+
 class AnalogClockApp:
-    """Analog clock application with alarm, 30-minute timer, top modal alerts, and audio."""
+    """Analog clock application with multiple alarms, 30-minute timer, top modal alerts, and audio."""
 
     def __init__(
         self,
@@ -796,8 +887,8 @@ class AnalogClockApp:
         self._flash_lit = False
         self._flash_colors = (DIAL_FLASH_BG, DIAL_FLASH_RIM)
 
-        self.alarm_target_time = None
-        self.alarm_snoozed = False
+        self.alarm_slots = []
+        self._next_alarm_slot_id = 1
         self.timer_end_time = None
         self.timer_counts = load_timer_counts(self.stats_path)
         self.timer_count_date = get_today_key(self.localtime_fn(self.wall_clock()))
@@ -811,6 +902,26 @@ class AnalogClockApp:
         self.update_timer_count_label()
         if auto_start:
             self.update_clock()
+
+    @property
+    def primary_alarm(self):
+        return self.alarm_slots[0]
+
+    @property
+    def alarm_target_time(self):
+        return self.primary_alarm.alarm_target_time
+
+    @alarm_target_time.setter
+    def alarm_target_time(self, value):
+        self.primary_alarm.alarm_target_time = value
+
+    @property
+    def alarm_snoozed(self):
+        return self.primary_alarm.alarm_snoozed
+
+    @alarm_snoozed.setter
+    def alarm_snoozed(self, value):
+        self.primary_alarm.alarm_snoozed = value
 
     def _build_ui(self):
         self.update_window_title()
@@ -910,11 +1021,26 @@ class AnalogClockApp:
 
         tk.Label(
             header_row,
-            text="ALARM",
+            text="ALARMS",
             font=("Helvetica", 9, "bold"),
             bg=BG_PANEL,
             fg=DATE_TEXT,
         ).pack(side=tk.LEFT)
+
+        self.add_alarm_button = tk.Button(
+            header_row,
+            text="+ Add",
+            command=self.add_alarm_slot,
+            font=("Helvetica", 8, "bold"),
+            relief="flat",
+            bd=0,
+            padx=7,
+            pady=1,
+        )
+        self.add_alarm_button.bind("<Enter>", on_btn_enter)
+        self.add_alarm_button.bind("<Leave>", on_btn_leave)
+        set_button_style(self.add_alarm_button, BTN_SECONDARY_BG, BTN_SECONDARY_HOVER, fg=ENTRY_FG, enabled=True)
+        self.add_alarm_button.pack(side=tk.LEFT, padx=(8, 0))
 
         self.status_label = tk.Label(
             header_row,
@@ -925,66 +1051,17 @@ class AnalogClockApp:
         )
         self.status_label.pack(side=tk.RIGHT)
 
-        controls_row = tk.Frame(self.alarm_panel, bg=BG_PANEL)
-        controls_row.pack(fill=tk.X)
+        self.alarms_container = tk.Frame(self.alarm_panel, bg=BG_PANEL)
+        self.alarms_container.pack(fill=tk.X)
 
-        self.alarm_time = tk.StringVar(master=self.root, value=PLACEHOLDER)
-        self.alarm_active = tk.BooleanVar(master=self.root, value=False)
-        self.confirmed_alarm_time = tk.StringVar(master=self.root, value="")
-        self.confirmed_alarm_24 = tk.StringVar(master=self.root, value="")
-
-        self.alarm_entry = tk.Entry(
-            controls_row,
-            textvariable=self.alarm_time,
-            width=13,
-            justify="center",
-            font=("Helvetica", 11),
-            bg=ENTRY_BG,
-            fg=ENTRY_PLACEHOLDER_FG,
-            insertbackground=ENTRY_FG,
-            disabledbackground=ENTRY_DISABLED_BG,
-            disabledforeground=BTN_DISABLED_FG,
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=BORDER_PANEL,
-            highlightcolor=BTN_PRIMARY_HOVER,
-            state="disabled",
-        )
-        self.alarm_entry.bind("<FocusIn>", self.on_entry_focus_in)
-        self.alarm_entry.bind("<FocusOut>", self.on_entry_focus_out)
-        self.alarm_entry.bind("<KeyRelease>", self._sync_alarm_entry_style)
-        self.alarm_entry.bind("<Return>", self.confirm_alarm)
-        self.alarm_entry.pack(side=tk.LEFT, ipady=4, padx=(0, 8), fill=tk.X, expand=True)
-
-        self.alarm_button = tk.Button(
-            controls_row,
-            text="Set Alarm",
-            command=self.toggle_alarm,
-            font=("Helvetica", 10, "bold"),
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=5,
-        )
-        self.alarm_button.bind("<Enter>", on_btn_enter)
-        self.alarm_button.bind("<Leave>", on_btn_leave)
-        set_button_style(self.alarm_button, BTN_PRIMARY_BG, BTN_PRIMARY_HOVER, enabled=True)
-        self.alarm_button.pack(side=tk.LEFT, padx=(0, 6))
-
-        self.confirm_button = tk.Button(
-            controls_row,
-            text="Confirm",
-            command=self.confirm_alarm,
-            font=("Helvetica", 10, "bold"),
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=5,
-        )
-        self.confirm_button.bind("<Enter>", on_btn_enter)
-        self.confirm_button.bind("<Leave>", on_btn_leave)
-        set_button_style(self.confirm_button, BTN_CONFIRM_BG, BTN_CONFIRM_HOVER, enabled=False)
-        self.confirm_button.pack(side=tk.LEFT)
+        primary = self._create_alarm_slot(removable=False)
+        self.alarm_time = primary.alarm_time
+        self.alarm_active = primary.alarm_active
+        self.confirmed_alarm_time = primary.confirmed_alarm_time
+        self.confirmed_alarm_24 = primary.confirmed_alarm_24
+        self.alarm_entry = primary.entry
+        self.alarm_button = primary.toggle_button
+        self.confirm_button = primary.confirm_button
 
         tk.Frame(self.alarm_panel, bg=BORDER_PANEL, height=1).pack(fill=tk.X, pady=(10, 8))
 
@@ -1153,6 +1230,7 @@ class AnalogClockApp:
         flash_bg=DIAL_FLASH_BG,
         flash_rim=DIAL_FLASH_RIM,
         display_label="",
+        alarm_slot=None,
     ):
         """Trigger audible noise, dial pulsing, in-window stop controls, and an always-on-top alert."""
         self._safe_bell()
@@ -1177,6 +1255,7 @@ class AnalogClockApp:
             "display_label": display_label,
             "flash_bg": flash_bg,
             "flash_rim": flash_rim,
+            "alarm_slot": alarm_slot,
         }
         self.start_flashing(flash_bg=flash_bg, flash_rim=flash_rim)
         self._refresh_alert_ui()
@@ -1255,27 +1334,44 @@ class AnalogClockApp:
             self.stop_flashing(reset_face=True)
             self._refresh_alert_ui()
 
+    def _choose_snooze_slot(self, preferred_slot=None):
+        if (
+            preferred_slot is not None
+            and preferred_slot in self.alarm_slots
+            and not (preferred_slot.alarm_active.get() and preferred_slot.confirmed_alarm_24.get())
+        ):
+            return preferred_slot
+        for slot in self.alarm_slots:
+            if not slot.alarm_active.get():
+                return slot
+        if len(self.alarm_slots) < MAX_ALARMS:
+            return self.add_alarm_slot(auto_arm=False)
+        return self.primary_alarm
+
     def snooze_active_alarm(self, modal=None, minutes=SNOOZE_DURATION_MINUTES):
-        """Silence the active alarm alert and re-arm the alarm for `minutes` from now."""
+        """Silence the active alarm alert and re-arm its alarm slot for `minutes` from now."""
         target_modal = modal if modal is not None else self._get_active_alert_by_kind("alarm")
+        preferred_slot = None
         if target_modal is not None:
+            preferred_slot = self._alert_meta.get(target_modal, {}).get("alarm_slot")
             target_modal.dismiss()
 
+        slot = self._choose_snooze_slot(preferred_slot)
         snooze_epoch = self.wall_clock() + max(1, int(minutes)) * 60
         snooze_local = self.localtime_fn(snooze_epoch)
         time_24 = f"{snooze_local.tm_hour:02d}:{snooze_local.tm_min:02d}"
         display_str = format_display_time(time_24)
 
-        self.alarm_active.set(True)
-        self.alarm_snoozed = True
-        self.alarm_target_time = snooze_epoch
-        self.confirmed_alarm_time.set(display_str)
-        self.confirmed_alarm_24.set(time_24)
-        self.alarm_time.set(display_str)
-        self.alarm_entry.config(state="normal", fg=ENTRY_FG)
-        self.alarm_button.config(text="Cancel")
-        set_button_style(self.alarm_button, BTN_DANGER_BG, BTN_DANGER_HOVER, enabled=True)
-        set_button_style(self.confirm_button, BTN_CONFIRM_BG, BTN_CONFIRM_HOVER, enabled=True)
+        slot.alarm_active.set(True)
+        slot.alarm_snoozed = True
+        slot.alarm_target_time = snooze_epoch
+        slot.confirmed_alarm_time.set(display_str)
+        slot.confirmed_alarm_24.set(time_24)
+        slot.alarm_time.set(display_str)
+        slot.entry.config(state="normal", fg=ENTRY_FG)
+        slot.toggle_button.config(text="Cancel")
+        set_button_style(slot.toggle_button, BTN_DANGER_BG, BTN_DANGER_HOVER, enabled=True)
+        set_button_style(slot.confirm_button, BTN_CONFIRM_BG, BTN_CONFIRM_HOVER, enabled=True)
         self.update_status_label()
         return display_str
 
@@ -1368,25 +1464,30 @@ class AnalogClockApp:
             font=("Helvetica", 17, "bold"), fill=DIGITAL_TEXT, tags="dynamic",
         )
 
-        alarm_24 = self.confirmed_alarm_24.get()
-        if self.alarm_active.get() and alarm_24:
-            ah, am = map(int, alarm_24.split(":"))
-            alarm_angle = math.radians(90 - ((ah % 12) + am / 60.0) * 30)
-            dx = math.cos(alarm_angle)
-            dy = -math.sin(alarm_angle)
-            px, py = -dy, dx
-            tip_r = 136
-            base_r = 147
-            half_w = 5
-            marker_pts = [
-                CX + dx * tip_r, CY + dy * tip_r,
-                CX + dx * base_r + px * half_w, CY + dy * base_r + py * half_w,
-                CX + dx * base_r - px * half_w, CY + dy * base_r - py * half_w,
-            ]
-            c.create_polygon(marker_pts, fill=ALARM_ACCENT, outline="", tags="dynamic")
-            badge_prefix = "SNOOZE" if self.alarm_snoozed else "ALARM"
+        armed_slots = self._get_armed_alarm_slots()
+        if armed_slots:
+            for slot in armed_slots:
+                ah, am = map(int, slot.confirmed_alarm_24.get().split(":"))
+                alarm_angle = math.radians(90 - ((ah % 12) + am / 60.0) * 30)
+                dx = math.cos(alarm_angle)
+                dy = -math.sin(alarm_angle)
+                px, py = -dy, dx
+                tip_r = 136
+                base_r = 147
+                half_w = 5
+                marker_pts = [
+                    CX + dx * tip_r, CY + dy * tip_r,
+                    CX + dx * base_r + px * half_w, CY + dy * base_r + py * half_w,
+                    CX + dx * base_r - px * half_w, CY + dy * base_r - py * half_w,
+                ]
+                c.create_polygon(marker_pts, fill=ALARM_ACCENT, outline="", tags="dynamic")
+            next_slot = armed_slots[0]
+            badge_prefix = "SNOOZE" if next_slot.alarm_snoozed else "ALARM"
+            extra_count = len(armed_slots) - 1
+            extra_suffix = f"  (+{extra_count})" if extra_count > 0 else ""
             c.create_text(
-                CX, CY + 82, text=f"{badge_prefix}  {self.confirmed_alarm_time.get()}",
+                CX, CY + 82,
+                text=f"{badge_prefix}  {next_slot.confirmed_alarm_time.get()}{extra_suffix}",
                 font=("Helvetica", 8, "bold"), fill=ALARM_ACCENT, tags="dynamic",
             )
         elif self._get_active_alert_by_kind("alarm") is not None:
@@ -1433,19 +1534,21 @@ class AnalogClockApp:
 
         triggered_at = f"{hours}:{minutes:02d}:{seconds:02d} {period}"
 
-        # Check alarm trigger (timestamp-based so skipping seconds == 0 never misses)
-        if should_trigger_alarm(self.alarm_active.get(), self.alarm_target_time, now_epoch):
-            triggered_display = self.confirmed_alarm_time.get()
-            self.toggle_alarm()  # Disable first to prevent re-triggering
-            self.trigger_alert(
-                kind="alarm",
-                title="Alarm",
-                message=f"Alarm triggered at {triggered_display}!",
-                subtitle=f"Triggered at {triggered_at}",
-                flash_bg=DIAL_FLASH_BG,
-                flash_rim=DIAL_FLASH_RIM,
-                display_label=triggered_display,
-            )
+        # Check alarm triggers (timestamp-based so skipping seconds == 0 never misses)
+        for slot in list(self.alarm_slots):
+            if should_trigger_alarm(slot.alarm_active.get(), slot.alarm_target_time, now_epoch):
+                triggered_display = slot.confirmed_alarm_time.get()
+                self.toggle_alarm_slot(slot)  # Disable first to prevent re-triggering
+                self.trigger_alert(
+                    kind="alarm",
+                    title="Alarm",
+                    message=f"Alarm triggered at {triggered_display}!",
+                    subtitle=f"Triggered at {triggered_at}",
+                    flash_bg=DIAL_FLASH_BG,
+                    flash_rim=DIAL_FLASH_RIM,
+                    display_label=triggered_display,
+                    alarm_slot=slot,
+                )
 
         # Check 30-minute timer trigger
         if timer_triggered:
@@ -1480,21 +1583,96 @@ class AnalogClockApp:
             if self._running:
                 self._tick_after_id = self.root.after(200, self.update_clock)
 
+    def _create_alarm_slot(self, removable=False):
+        slot_id = self._next_alarm_slot_id
+        self._next_alarm_slot_id += 1
+        slot = AlarmSlot(
+            slot_id=slot_id,
+            root=self.root,
+            parent=self.alarms_container,
+            removable=removable,
+            on_toggle=self.toggle_alarm_slot,
+            on_confirm=self.confirm_alarm_slot,
+            on_remove=self.remove_alarm_slot,
+            on_focus_in=self._on_slot_entry_focus_in,
+            on_focus_out=self._on_slot_entry_focus_out,
+            on_key_release=self._sync_slot_entry_style,
+        )
+        pady = (6, 0) if self.alarm_slots else (0, 0)
+        slot.row_frame.pack(fill=tk.X, pady=pady)
+        self.alarm_slots.append(slot)
+        self._update_add_alarm_button()
+        return slot
+
+    def _update_add_alarm_button(self):
+        can_add = len(self.alarm_slots) < MAX_ALARMS
+        set_button_style(
+            self.add_alarm_button,
+            BTN_SECONDARY_BG,
+            BTN_SECONDARY_HOVER,
+            fg=ENTRY_FG,
+            enabled=can_add,
+        )
+
+    def add_alarm_slot(self, auto_arm=True):
+        """Add an additional alarm row (up to MAX_ALARMS) and optionally arm it for immediate input."""
+        if len(self.alarm_slots) >= MAX_ALARMS:
+            return None
+        slot = self._create_alarm_slot(removable=True)
+        if auto_arm:
+            self.toggle_alarm_slot(slot)
+        else:
+            self.update_status_label()
+        return slot
+
+    def remove_alarm_slot(self, slot):
+        """Remove a removable additional alarm row and cancel it if armed."""
+        if not slot.removable or slot not in self.alarm_slots:
+            return
+        slot.alarm_active.set(False)
+        slot.alarm_snoozed = False
+        slot.alarm_target_time = None
+        slot.confirmed_alarm_time.set("")
+        slot.confirmed_alarm_24.set("")
+        self.alarm_slots.remove(slot)
+        try:
+            slot.row_frame.destroy()
+        except tk.TclError:
+            pass
+        self.root.focus_set()
+        self._update_add_alarm_button()
+        self.update_status_label()
+
+    def _get_armed_alarm_slots(self):
+        armed = [
+            slot for slot in self.alarm_slots
+            if slot.alarm_active.get() and slot.confirmed_alarm_24.get()
+        ]
+        armed.sort(key=lambda s: (s.alarm_target_time is None, s.alarm_target_time or 0.0))
+        return armed
+
     def update_status_label(self):
         """Update the alarm status text in the control panel."""
-        if not self.alarm_active.get():
-            ringing_alarm = self._get_active_alert_by_kind("alarm")
-            if ringing_alarm is not None:
-                display_label = self._alert_meta.get(ringing_alarm, {}).get("display_label", "")
-                text = f"Ringing · {display_label}" if display_label else "Ringing"
-                self.status_label.config(text=text, fg=ALARM_ACCENT)
-            else:
-                self.status_label.config(text="Off", fg=DATE_TEXT)
-        elif self.confirmed_alarm_time.get():
-            prefix = "Snoozed" if self.alarm_snoozed else "Active"
-            self.status_label.config(text=f"{prefix} · {self.confirmed_alarm_time.get()}", fg=ALARM_ACCENT)
-        else:
+        armed_slots = self._get_armed_alarm_slots()
+        ringing_alarm = self._get_active_alert_by_kind("alarm")
+        if ringing_alarm is not None:
+            display_label = self._alert_meta.get(ringing_alarm, {}).get("display_label", "")
+            text = f"Ringing · {display_label}" if display_label else "Ringing"
+            self.status_label.config(text=text, fg=ALARM_ACCENT)
+        elif len(armed_slots) == 1:
+            slot = armed_slots[0]
+            prefix = "Snoozed" if slot.alarm_snoozed else "Active"
+            self.status_label.config(text=f"{prefix} · {slot.confirmed_alarm_time.get()}", fg=ALARM_ACCENT)
+        elif len(armed_slots) > 1:
+            next_slot = armed_slots[0]
+            self.status_label.config(
+                text=f"{len(armed_slots)} Active · Next {next_slot.confirmed_alarm_time.get()}",
+                fg=ALARM_ACCENT,
+            )
+        elif any(slot.alarm_active.get() for slot in self.alarm_slots):
             self.status_label.config(text="Enter time & confirm", fg=NUMERAL_COLOR)
+        else:
+            self.status_label.config(text="Off", fg=DATE_TEXT)
 
     def update_timer_status_label(self):
         """Update the 30-minute timer status text when idle or alerting."""
@@ -1509,74 +1687,89 @@ class AnalogClockApp:
         else:
             self.timer_status_label.config(text="Off", fg=DATE_TEXT)
 
-    def _sync_alarm_entry_style(self, _event=None):
-        if str(self.alarm_entry["state"]) != "normal":
+    def _sync_slot_entry_style(self, slot, _event=None):
+        if str(slot.entry["state"]) != "normal":
             return
-        fg = ENTRY_PLACEHOLDER_FG if self.alarm_time.get() == PLACEHOLDER else ENTRY_FG
-        self.alarm_entry.config(fg=fg)
+        fg = ENTRY_PLACEHOLDER_FG if slot.alarm_time.get() == PLACEHOLDER else ENTRY_FG
+        slot.entry.config(fg=fg)
+
+    def _on_slot_entry_focus_in(self, slot, _event):
+        if str(slot.entry["state"]) != "normal":
+            return
+        if slot.alarm_time.get() == PLACEHOLDER:
+            slot.entry.delete(0, tk.END)
+        slot.entry.config(fg=ENTRY_FG)
+
+    def _on_slot_entry_focus_out(self, slot, _event):
+        if str(slot.entry["state"]) != "normal":
+            return
+        if not slot.alarm_time.get().strip():
+            slot.alarm_time.set(PLACEHOLDER)
+            slot.entry.config(fg=ENTRY_PLACEHOLDER_FG)
+        else:
+            self._sync_slot_entry_style(slot)
+
+    def _sync_alarm_entry_style(self, _event=None):
+        self._sync_slot_entry_style(self.primary_alarm, _event)
 
     def on_entry_focus_in(self, _event):
-        if str(self.alarm_entry["state"]) != "normal":
-            return
-        if self.alarm_time.get() == PLACEHOLDER:
-            self.alarm_entry.delete(0, tk.END)
-        self.alarm_entry.config(fg=ENTRY_FG)
+        self._on_slot_entry_focus_in(self.primary_alarm, _event)
 
     def on_entry_focus_out(self, _event):
-        if str(self.alarm_entry["state"]) != "normal":
-            return
-        if not self.alarm_time.get().strip():
-            self.alarm_time.set(PLACEHOLDER)
-            self.alarm_entry.config(fg=ENTRY_PLACEHOLDER_FG)
-        else:
-            self._sync_alarm_entry_style()
+        self._on_slot_entry_focus_out(self.primary_alarm, _event)
 
-    def toggle_alarm(self):
-        if self.alarm_active.get():
-            self.alarm_active.set(False)
-            self.alarm_snoozed = False
-            self.alarm_target_time = None
-            self.confirmed_alarm_time.set("")
-            self.confirmed_alarm_24.set("")
-            self.alarm_time.set(PLACEHOLDER)
-            self.alarm_entry.config(state="disabled", fg=ENTRY_PLACEHOLDER_FG)
+    def toggle_alarm_slot(self, slot):
+        if slot.alarm_active.get():
+            slot.alarm_active.set(False)
+            slot.alarm_snoozed = False
+            slot.alarm_target_time = None
+            slot.confirmed_alarm_time.set("")
+            slot.confirmed_alarm_24.set("")
+            slot.alarm_time.set(PLACEHOLDER)
+            slot.entry.config(state="disabled", fg=ENTRY_PLACEHOLDER_FG)
             self.root.focus_set()
-            self.alarm_button.config(text="Set Alarm")
-            set_button_style(self.alarm_button, BTN_PRIMARY_BG, BTN_PRIMARY_HOVER, enabled=True)
-            set_button_style(self.confirm_button, BTN_CONFIRM_BG, BTN_CONFIRM_HOVER, enabled=False)
+            slot.toggle_button.config(text="Set Alarm")
+            set_button_style(slot.toggle_button, BTN_PRIMARY_BG, BTN_PRIMARY_HOVER, enabled=True)
+            set_button_style(slot.confirm_button, BTN_CONFIRM_BG, BTN_CONFIRM_HOVER, enabled=False)
         else:
-            self.alarm_active.set(True)
-            self.alarm_snoozed = False
-            self.alarm_target_time = None
-            self.alarm_button.config(text="Cancel")
-            set_button_style(self.alarm_button, BTN_DANGER_BG, BTN_DANGER_HOVER, enabled=True)
-            set_button_style(self.confirm_button, BTN_CONFIRM_BG, BTN_CONFIRM_HOVER, enabled=True)
-            if self.alarm_time.get() == PLACEHOLDER:
-                self.alarm_time.set("")
-            self.alarm_entry.config(state="normal", fg=ENTRY_FG)
-            self.alarm_entry.focus_set()
+            slot.alarm_active.set(True)
+            slot.alarm_snoozed = False
+            slot.alarm_target_time = None
+            slot.toggle_button.config(text="Cancel")
+            set_button_style(slot.toggle_button, BTN_DANGER_BG, BTN_DANGER_HOVER, enabled=True)
+            set_button_style(slot.confirm_button, BTN_CONFIRM_BG, BTN_CONFIRM_HOVER, enabled=True)
+            if slot.alarm_time.get() == PLACEHOLDER:
+                slot.alarm_time.set("")
+            slot.entry.config(state="normal", fg=ENTRY_FG)
+            slot.entry.focus_set()
         self.update_status_label()
 
-    def confirm_alarm(self, _event=None):
-        if not self.alarm_active.get():
+    def toggle_alarm(self):
+        self.toggle_alarm_slot(self.primary_alarm)
+
+    def confirm_alarm_slot(self, slot, _event=None):
+        if not slot.alarm_active.get():
             return
-        time_str = self.alarm_time.get().strip()
+        time_str = slot.alarm_time.get().strip()
         is_valid, time_24, error_message = validate_time_format(time_str)
         if is_valid:
             display_str = format_display_time(time_24)
-            self.alarm_snoozed = False
-            self.alarm_time.set(display_str)
-            self.alarm_entry.config(fg=ENTRY_FG)
-            self.confirmed_alarm_time.set(display_str)
-            self.confirmed_alarm_24.set(time_24)
-            self.alarm_target_time = compute_next_alarm_timestamp(time_24, self.wall_clock())
+            slot.alarm_snoozed = False
+            slot.alarm_time.set(display_str)
+            slot.entry.config(fg=ENTRY_FG)
+            slot.confirmed_alarm_time.set(display_str)
+            slot.confirmed_alarm_24.set(time_24)
+            slot.alarm_target_time = compute_next_alarm_timestamp(time_24, self.wall_clock())
             self.update_status_label()
             self.info_dialog_fn("Alarm Set", f"Alarm set for {display_str}", parent=self.root)
         else:
             self.error_dialog_fn("Invalid Time", error_message, parent=self.root)
-            self.alarm_time.set("")
-            self.alarm_entry.config(fg=ENTRY_FG)
-            self.alarm_entry.focus_set()
+            slot.alarm_time.set("")
+            slot.entry.config(fg=ENTRY_FG)
+            slot.entry.focus_set()
+
+    def confirm_alarm(self, _event=None):
+        self.confirm_alarm_slot(self.primary_alarm, _event)
 
     def update_timer_count_label(self):
         """Update the daily 30-minute timer count display in the control panel."""
